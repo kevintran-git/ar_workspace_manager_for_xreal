@@ -34,8 +34,13 @@ EOF
 
 openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
   -keyout "$TMP/key.pem" -out "$TMP/cert.pem" -config "$TMP/openssl.cnf" >/dev/null 2>&1
-# -legacy: OpenSSL 3 defaults to a PKCS12 MAC that macOS `security` can't import.
-openssl pkcs12 -export -legacy -inkey "$TMP/key.pem" -in "$TMP/cert.pem" \
+# -legacy: OpenSSL 3 defaults to a PKCS12 MAC that macOS `security` can't import. macOS's own
+# /usr/bin/openssl is LibreSSL, which already writes the old format and rejects the flag.
+LEGACY=()
+if openssl version | grep -q '^OpenSSL 3'; then
+  LEGACY=(-legacy)
+fi
+openssl pkcs12 -export "${LEGACY[@]}" -inkey "$TMP/key.pem" -in "$TMP/cert.pem" \
   -out "$TMP/id.p12" -passout pass:vrdesktop -name "$NAME" >/dev/null 2>&1
 
 # -T /usr/bin/codesign pre-authorizes codesign to use the key without a keychain prompt.

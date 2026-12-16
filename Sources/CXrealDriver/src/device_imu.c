@@ -32,6 +32,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <Fusion/Fusion.h>
 #include "json.h"
@@ -106,7 +107,18 @@ static bool send_payload(device_imu_type *device, uint8_t size, const uint8_t *p
 		payload_size = MAX_PACKET_SIZE;
 	}
 
-	int transferred = hid_write(device->handle, payload, payload_size);
+	/* Writes can transiently fail right after plug-in or while the IMU is flooding reports from a
+	 * previous session — retry a few times before giving up. */
+	int transferred = -1;
+	for (int attempt = 0; attempt < 5; attempt++)
+	{
+		transferred = hid_write(device->handle, payload, payload_size);
+		if (transferred == payload_size)
+		{
+			break;
+		}
+		usleep(20 * 1000);
+	}
 
 	if (transferred != payload_size)
 	{
@@ -207,6 +219,37 @@ static bool recv_payload_msg(device_imu_type *device, uint8_t msgid, uint8_t len
 	return true;
 }
 
+// Waits for the reply to `msgid`, skipping IMU reports still streaming from an earlier session.
+// Returns the reply's payload length (copied into `out`, at most `capacity` bytes), or -1.
+static int recv_reply(device_imu_type *device, uint8_t msgid, uint8_t *out, uint32_t capacity)
+{
+	static uint8_t buffer[4096];
+	for (int attempt = 0; attempt < 400; attempt++)
+	{
+		const int transferred = hid_read_timeout(device->handle, buffer, sizeof(buffer), 250);
+		if (transferred < 0)
+		{
+			return -1;
+		}
+		if (transferred < 8 || buffer[0] != 0xAA || buffer[7] != msgid)
+		{
+			continue;
+		}
+		// Payload size varies by model (56 bytes on the Air series, larger on the Air 2 Ultra),
+		// so trust the length the glasses report.
+		int len = (int)(buffer[5] | (buffer[6] << 8)) - 3;
+		if (len > transferred - 8) len = transferred - 8;
+		if (len > (int)capacity) len = (int)capacity;
+		if (len <= 0)
+		{
+			return -1;
+		}
+		memcpy(out, buffer + 8, (size_t)len);
+		return len;
+	}
+	return -1;
+}
+
 static FusionVector json_object_get_vector(struct json_object *obj)
 {
 	if ((!json_object_is_type(obj, json_type_array)) ||
@@ -238,7 +281,28 @@ static FusionQuaternion json_object_get_quaternion(struct json_object *obj)
 	return quaternion;
 }
 
+static device_imu_error_type device_imu_open_impl(device_imu_type *device, device_imu_event_callback callback);
+
+/* Opens the IMU. Any failure after the HID layer is initialised releases everything the attempt
+ * acquired — most importantly the HID handle, which hidapi opens in EXCLUSIVE (seize) mode on
+ * macOS. Without this, a single failed handshake (e.g. a write that fails while the glasses are
+ * still streaming from a previous session, or just after plug-in) leaked a seized handle, and
+ * every later retry failed with "No handle" until the app quit or the glasses were replugged. */
 device_imu_error_type device_imu_open(device_imu_type *device, device_imu_event_callback callback)
+{
+	const device_imu_error_type result = device_imu_open_impl(device, callback);
+
+	if ((result != DEVICE_IMU_ERROR_NO_ERROR) &&
+			(result != DEVICE_IMU_ERROR_NO_DEVICE) &&
+			(result != DEVICE_IMU_ERROR_NOT_INITIALIZED))
+	{
+		device_imu_close(device); /* hid_close + device_exit + frees partial allocations */
+	}
+
+	return result;
+}
+
+static device_imu_error_type device_imu_open_impl(device_imu_type *device, device_imu_event_callback callback)
 {
 	if (!device)
 	{
@@ -268,7 +332,7 @@ device_imu_error_type device_imu_open(device_imu_type *device, device_imu_event_
 		if (interface_id != -1 && it->interface_number == interface_id)
 		{
 			device->product_id = it->product_id;
-			device->handle = hid_open_path(it->path);
+			device->handle = device_open_path_evicting(it->path);
 
 			if (device->handle != NULL)
 			{
@@ -341,7 +405,7 @@ device_imu_error_type device_imu_open(device_imu_type *device, device_imu_event_
 	}
 
 	uint32_t calibration_len = 0;
-	if (recv_payload_msg(device, DEVICE_IMU_MSG_GET_CAL_DATA_LENGTH, 4, (uint8_t *)&calibration_len))
+	if (recv_reply(device, DEVICE_IMU_MSG_GET_CAL_DATA_LENGTH, (uint8_t *)&calibration_len, 4) == 4)
 	{
 		char *calibration_data = malloc(calibration_len + 1);
 
@@ -355,17 +419,34 @@ device_imu_error_type device_imu_open(device_imu_type *device, device_imu_event_
 				break;
 			}
 
-			const uint8_t next = (remaining > 56 ? 56 : remaining);
-
-			if (!recv_payload_msg(device, DEVICE_IMU_MSG_CAL_DATA_GET_NEXT_SEGMENT, next, (uint8_t *)calibration_data + position))
+			const int next = recv_reply(device, DEVICE_IMU_MSG_CAL_DATA_GET_NEXT_SEGMENT, (uint8_t *)calibration_data + position, remaining);
+			if (next <= 0)
 			{
 				break;
 			}
 
-			position += next;
+			position += (uint32_t)next;
 		}
 
-		calibration_data[calibration_len] = '\0';
+		calibration_data[position] = '\0';
+		calibration_len = position;
+
+		// The glasses keep their read cursor across sessions, so a dump that follows an interrupted
+		// one starts mid-file and wraps around. Rotate it back so it begins at the opening brace.
+		if (calibration_len > 2 && calibration_data[0] != '{')
+		{
+			const char *seam = strstr(calibration_data, "}{");
+			if (seam)
+			{
+				const size_t head = (size_t)(seam + 1 - calibration_data);
+				char *rotated = malloc(calibration_len + 1);
+				memcpy(rotated, calibration_data + head, calibration_len - head);
+				memcpy(rotated + (calibration_len - head), calibration_data, head);
+				rotated[calibration_len] = '\0';
+				free(calibration_data);
+				calibration_data = rotated;
+			}
+		}
 
 		struct json_tokener *tokener = json_tokener_new();
 		struct json_object *root = json_tokener_parse_ex(tokener, calibration_data, calibration_len);

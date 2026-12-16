@@ -90,7 +90,10 @@ cp "$ROOT/App/LaunchDaemons/uk.co.ketelle.ar.workspace.manager.helper.plist" \
 IDENTITY="${CODESIGN_IDENTITY:-}"
 if [[ -z "$IDENTITY" ]]; then
   # No -v: a self-signed cert is usable by codesign but shows as "not trusted" under -v.
-  for pat in "Developer ID Application" "Apple Development" "VRDesktop Self-Signed"; do
+  # "Apple Development" certificates are deliberately NOT auto-picked: they expire yearly and can be
+  # revoked, and macOS refuses to launch an app signed with a revoked one and moves it to the Trash.
+  # Without a Developer ID or the self-signed identity, the build falls through to ad-hoc signing.
+  for pat in "Developer ID Application" "VRDesktop Self-Signed"; do
     IDENTITY="$(security find-identity -p codesigning 2>/dev/null \
       | awk -F'"' -v p="$pat" '$0 ~ p {print $2; exit}')"
     [[ -n "$IDENTITY" ]] && break

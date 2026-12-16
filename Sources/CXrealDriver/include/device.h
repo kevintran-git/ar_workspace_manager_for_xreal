@@ -41,6 +41,17 @@ bool device_init();
 
 void device_exit();
 
+struct hid_device_;
+
+// Kills every other process that has the HID interface at `hid_path` (a hidapi path) open
+// exclusively, so this process can open it. Returns the number of processes killed.
+// Non-exclusive openers and system processes are left alone.
+int device_evict_exclusive_holders(const char *hid_path);
+
+// hid_open_path, but when the open fails because another process holds the interface, evicts
+// that process and retries. Returns NULL if the interface still can't be opened.
+struct hid_device_ *device_open_path_evicting(const char *hid_path);
+
 #ifdef __cplusplus
 } // extern "C"
 #endif
